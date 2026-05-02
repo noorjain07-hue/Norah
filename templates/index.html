@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>IPMAT Quiz Generator</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <header>
+    <h1>IPMAT Quiz Generator</h1>
+    <p class="tagline">Paste your vocab. Pick the formats. Practice.</p>
+  </header>
+
+  <main>
+    <!-- SETUP VIEW -->
+    <section id="setup-view" class="view active">
+      <div class="card">
+        <label for="vocab" class="field-label">Your vocabulary or text</label>
+        <p class="field-hint">Paste a list of words, a passage, or anything else you want the questions built from.</p>
+        <textarea id="vocab" placeholder="e.g.&#10;ephemeral&#10;garrulous&#10;cogent&#10;specious&#10;reticent&#10;..."></textarea>
+      </div>
+
+      <div class="card">
+        <label class="field-label">Question types &amp; count</label>
+        <p class="field-hint">Pick how many of each format. Total capped at {{ max_questions }}.</p>
+        <div class="type-grid">
+          {% for key, label in question_types.items() %}
+          <div class="type-row">
+            <span class="type-label">{{ label }}</span>
+            <div class="counter">
+              <button type="button" class="step" data-action="dec" data-target="{{ key }}">−</button>
+              <input type="number" id="count-{{ key }}" data-type="{{ key }}" value="0" min="0" max="{{ max_questions }}">
+              <button type="button" class="step" data-action="inc" data-target="{{ key }}">+</button>
+            </div>
+          </div>
+          {% endfor %}
+        </div>
+        <div class="total-row">
+          <span>Total: <strong id="total-count">0</strong> / {{ max_questions }}</span>
+        </div>
+      </div>
+
+      <button id="generate-btn" class="primary-btn">Generate Quiz</button>
+      <div id="error-msg" class="error" hidden></div>
+    </section>
+
+    <!-- LOADING VIEW -->
+    <section id="loading-view" class="view">
+      <div class="loading-wrap">
+        <div class="spinner"></div>
+        <p>Generating your quiz... this takes 15–30 seconds.</p>
+      </div>
+    </section>
+
+    <!-- QUIZ VIEW -->
+    <section id="quiz-view" class="view">
+      <div class="quiz-progress">
+        <span id="progress-text">Question 1 of 10</span>
+        <div class="progress-bar"><div id="progress-fill"></div></div>
+      </div>
+
+      <div class="card question-card">
+        <div class="question-meta">
+          <span class="badge" id="q-type-badge">Synonym</span>
+        </div>
+        <p class="question-text" id="q-text"></p>
+        <div class="options" id="q-options"></div>
+        <div class="feedback" id="q-feedback" hidden>
+          <p class="verdict" id="q-verdict"></p>
+          <p class="explanation" id="q-explanation"></p>
+        </div>
+      </div>
+
+      <div class="quiz-actions">
+        <button id="submit-btn" class="primary-btn" disabled>Submit Answer</button>
+        <button id="next-btn" class="primary-btn" hidden>Next Question</button>
+      </div>
+    </section>
+
+    <!-- RESULT VIEW -->
+    <section id="result-view" class="view">
+      <div class="card result-card">
+        <h2>Quiz Complete</h2>
+        <p class="score-line">Score: <strong id="final-score">0 / 0</strong></p>
+        <p class="score-percent" id="final-percent">0%</p>
+        <p class="score-message" id="score-message"></p>
+        <div class="result-actions">
+          <button id="review-btn" class="secondary-btn">Review Answers</button>
+          <button id="retry-btn" class="primary-btn">New Quiz</button>
+        </div>
+      </div>
+
+      <div id="review-section" class="review-section" hidden>
+        <h3>Review</h3>
+        <div id="review-list"></div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <p>Built for IPMAT prep · Powered by Claude</p>
+  </footer>
+
+  <script src="{{ url_for('static', filename='quiz.js') }}"></script>
+</body>
+</html>
