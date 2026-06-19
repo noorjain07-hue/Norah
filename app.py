@@ -1,241 +1,238 @@
+import io
 import json
 import os
+import re
 
 import anthropic
+import pypdf
 from dotenv import load_dotenv
 from flask import Flask, jsonify, render_template, request
 
 load_dotenv()
 
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 30 * 1024 * 1024  # 30 MB uploads
+
 client = anthropic.Anthropic()
 
-QUESTION_TYPES = {
-    "synonym": "Synonyms",
-    "antonym": "Antonyms",
-    "confusing_words": "Confusing Words",
-    "fill_blank": "Fill in the Blanks",
-    "parajumble": "Parajumbles",
-    "idiom": "Idioms & Phrases",
+# The model can be overridden via the environment, but defaults to the latest Opus.
+MODEL = os.environ.get("FLASHCARD_MODEL", "claude-opus-4-8")
+
+# Hard ceiling so a single request can't ask for an unreasonable deck.
+MAX_CARDS = 400
+
+# Card formats. The labels are shown in the UI; the keys are what the model emits.
+CARD_TYPES = {
+    "definition": "Definitions",
+    "concept": "Concepts & Principles",
+    "application": "Application / Scenarios",
+    "distinction": "Distinctions",
+    "enumeration": "Lists & Elements",
+    "cloze": "Cloze (fill-in-the-blank)",
 }
 
-MAX_QUESTIONS = 30
-
-QUIZ_SCHEMA = {
+CARD_SCHEMA = {
     "type": "object",
     "properties": {
-        "questions": {
+        "cards": {
             "type": "array",
             "items": {
                 "type": "object",
                 "properties": {
-                    "type": {
-                        "type": "string",
-                        "enum": list(QUESTION_TYPES.keys()),
-                    },
-                    "question": {"type": "string"},
-                    "options": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                    },
-                    "correct_index": {"type": "integer"},
-                    "explanation": {"type": "string"},
+                    "type": {"type": "string", "enum": list(CARD_TYPES.keys())},
+                    "topic": {"type": "string"},
+                    "front": {"type": "string"},
+                    "back": {"type": "string"},
+                    "hint": {"type": "string"},
                 },
-                "required": [
-                    "type",
-                    "question",
-                    "options",
-                    "correct_index",
-                    "explanation",
-                ],
+                "required": ["type", "topic", "front", "back", "hint"],
                 "additionalProperties": False,
             },
         }
     },
-    "required": ["questions"],
+    "required": ["cards"],
     "additionalProperties": False,
 }
 
-SYSTEM_PROMPT = """You are an expert IPMAT (Integrated Programme in Management Aptitude Test) Verbal Ability quiz writer. Your job is to take vocabulary or text supplied by an aspirant and turn it into exam-style multiple-choice questions of the kinds that actually appear on IPMAT, CAT, and similar Indian B-school entrance tests.
+SYSTEM_PROMPT = """You are an expert law tutor and a specialist in spaced-repetition flashcard design. A student is studying law and has a memory impairment, so the cards you write must be engineered for durable retention — not just to restate the text.
 
-You generate questions in six formats. Read the rules — and the worked examples — carefully. The rules are non-negotiable.
-
-================================================================
-FORMAT 1 — SYNONYM
-================================================================
-- Stem: "Choose the word closest in meaning to: WORD"
-- Four single-word options. One is a clean synonym. The other three are PLAUSIBLE distractors: near-synonyms that don't quite fit, words that share a connotation but not a denotation, or commonly confused vocabulary.
-- Avoid silly distractors (e.g., for "ephemeral", do not put "elephant"). The exam tests precision.
-
-Example:
-{
-  "type": "synonym",
-  "question": "Choose the word closest in meaning to: EPHEMERAL",
-  "options": ["fleeting", "eternal", "elaborate", "ethereal"],
-  "correct_index": 0,
-  "explanation": "Ephemeral means lasting a very short time. 'Fleeting' is the closest synonym. 'Ethereal' (delicate, heavenly) is a tempting distractor because of the similar sound."
-}
+You will be given an excerpt from a law study document (a chapter or unit) and asked for a specific number of flashcards covering that excerpt. Produce cards that a serious student could use to actually learn and retain the material.
 
 ================================================================
-FORMAT 2 — ANTONYM
+NON-NEGOTIABLE RULES OF GOOD FLASHCARD DESIGN
 ================================================================
-- Stem: "Choose the word opposite in meaning to: WORD"
-- Four single-word options. One is a clean antonym. Distractors should INCLUDE at least one synonym of the original word (a classic exam trap), plus near-antonyms.
+1. ATOMIC. One idea per card. Never bundle several facts into one answer. If a section contains five elements, that is one "enumeration" card for the list PLUS (where useful) one card per element — not a single card with a paragraph.
 
-Example:
-{
-  "type": "antonym",
-  "question": "Choose the word opposite in meaning to: GARRULOUS",
-  "options": ["talkative", "reticent", "verbose", "amiable"],
-  "correct_index": 1,
-  "explanation": "Garrulous means excessively talkative; 'reticent' (reserved, uncommunicative) is the opposite. 'Talkative' and 'verbose' are synonyms placed as traps."
-}
+2. ACTIVE RECALL. The FRONT must pose a genuine question or prompt that forces retrieval. Never write a front that can be answered "yes/no" or that gives the answer away. Good fronts start with: "What is...", "Define...", "Why does...", "When is...", "How does X differ from Y...", "Which section governs...", "Give an example of...".
+
+3. PRECISE, SELF-CONTAINED BACKS. The BACK is the answer only — concise but complete. One or two sentences for most cards. Include the governing section number when the text gives one (e.g. "Section 10"). Do not pad with filler.
+
+4. GROUND EVERYTHING IN THE SUPPLIED TEXT. Use the document's own definitions, section numbers, and examples. Do NOT invent law, cases, or sections that are not in the excerpt. If the excerpt gives a worked example, turn it into an "application" card.
+
+5. RETENTION HOOKS. The "hint" field is a memory aid for a student who is struggling to retain — a mnemonic, a key word to anchor on, a contrast, or a tiny clue. It must NOT give away the full answer. If no good hook exists, use an empty string.
 
 ================================================================
-FORMAT 3 — CONFUSING_WORDS
+CARD FORMATS (the "type" field)
 ================================================================
-- Stem: a single sentence with one blank. The sentence must make the meaning clear from context.
-- Four options drawn from a set of commonly confused words (and their inflections). Examples of confusion sets: affect/effect, principal/principle, complement/compliment, eminent/imminent, stationary/stationery, discreet/discrete, allusion/illusion, fewer/less, who/whom, lay/lie, accept/except, adverse/averse.
-- Exactly one option is correct given the sentence's meaning AND grammar.
-
-Example:
-{
-  "type": "confusing_words",
-  "question": "Her speech had a profound _____ on the audience's morale.",
-  "options": ["affect", "effect", "affecting", "effected"],
-  "correct_index": 1,
-  "explanation": "'Effect' is the noun meaning result or impact, which is what the sentence requires. 'Affect' is a verb (to influence)."
-}
+- definition  — A legal term on the front; its precise definition (with section, if any) on the back.
+- concept     — A principle or rule. Front asks "why/how/what is the effect of..."; back explains it.
+- application — A short factual scenario or the document's own example on the front; the legal outcome/why on the back. These are the highest-value cards for retention — include plenty when the text supports them.
+- distinction — "How does X differ from Y?" for commonly confused pairs (e.g. agreement vs contract, void vs voidable). Back states the key difference crisply.
+- enumeration — "What are the essential elements of X?" Back is a short, ordered/bulleted list. Pair these with individual cards for the important items.
+- cloze       — A sentence from (or faithfully built on) the text with the key term blanked as "_____". The back is ONLY the missing term/phrase. Use these for definitions and section numbers worth memorising verbatim.
 
 ================================================================
-FORMAT 4 — FILL_BLANK
+QUALITY BAR
 ================================================================
-- Stem: one sentence with a single blank. The sentence should require the test-taker to understand the precise nuance of the missing word — not just any word that fits grammatically.
-- Four options that ALL fit grammatically. Only one fits the meaning precisely.
-- Use the student's vocabulary list whenever possible.
-
-Example:
-{
-  "type": "fill_blank",
-  "question": "Despite her years of experience, her arguments remained _____, swaying no one in the committee.",
-  "options": ["cogent", "specious", "incisive", "trenchant"],
-  "correct_index": 1,
-  "explanation": "The sentence implies the arguments failed to convince — i.e., they only seemed plausible. 'Specious' (superficially plausible but actually wrong) fits. The other three all describe arguments that ARE persuasive, the opposite of what's needed."
-}
-
-================================================================
-FORMAT 5 — PARAJUMBLE
-================================================================
-- The "question" field must contain four jumbled sentences labeled S1, S2, S3, S4 (each sentence on its own line). The reader must reconstruct the original paragraph.
-- The four "options" are orderings written as hyphenated labels, e.g. "S3-S1-S4-S2".
-- The correct order should produce a coherent passage with a clear opening sentence (often a topic statement), logical development, and a closing/conclusion. Use connective cues: pronouns referring back, "however", "moreover", "this", "such", etc.
-- Distractor orders should look plausible at a glance but break the logical flow.
-
-Example:
-{
-  "type": "parajumble",
-  "question": "Arrange the following sentences in the correct logical order:\\n\\nS1: This false sense of comfort is what makes echo chambers so dangerous.\\nS2: Social media platforms increasingly curate content based on user preferences.\\nS3: As a result, users are repeatedly exposed only to viewpoints they already agree with.\\nS4: Over time, this curation creates digital environments known as echo chambers.",
-  "options": ["S2-S4-S3-S1", "S2-S3-S4-S1", "S4-S2-S3-S1", "S1-S2-S3-S4"],
-  "correct_index": 1,
-  "explanation": "S2 introduces the topic (curation). S3 follows as the immediate consequence ('As a result'). S4 names the phenomenon ('this curation creates... echo chambers'). S1 concludes by characterizing them. The other orders break the cause-effect chain."
-}
-
-================================================================
-FORMAT 6 — IDIOM
-================================================================
-- Stem: an English idiom or phrase, e.g. "to bite the bullet" or "a wild goose chase".
-- Four meaning options written as short phrases. Only one captures the idiom correctly.
-- Distractors should be the LITERAL interpretation, a similar-sounding-but-different idiom's meaning, or a related-but-incorrect sense.
-
-Example:
-{
-  "type": "idiom",
-  "question": "What does the idiom 'to throw the baby out with the bathwater' mean?",
-  "options": [
-    "to give up on a difficult task",
-    "to discard something valuable along with what is unwanted",
-    "to make a decision in haste and regret it",
-    "to ruin a celebration by sharing bad news"
-  ],
-  "correct_index": 1,
-  "explanation": "The idiom warns against discarding something good (the baby) while getting rid of something undesirable (the dirty bathwater). Option C describes 'acting in haste', a different idiom; option A is unrelated."
-}
-
-================================================================
-GENERAL QUALITY BAR
-================================================================
-- For EVERY question:
-  * Always exactly 4 options.
-  * "correct_index" is 0, 1, 2, or 3 — never another value.
-  * "explanation" is one or two sentences. Say why the correct answer is correct AND, when useful, why a tempting distractor is wrong.
-  * Never reveal the answer in the stem.
-
-- Vary difficulty across the set. Mix easy gimmes with questions that require careful thought. Don't make everything brutal.
-
-- Use the aspirant's supplied vocabulary as the PRIMARY source. If they don't supply enough material for a particular format (e.g., parajumbles need full sentences), invent suitable content yourself, ideally on themes related to their list.
-
-- Tone: contemporary standard English. Avoid archaic phrasing unless intentional. Stems should sound like real exam questions, not riddles.
-
-- Order the questions in the response array in the SAME order the user requested them (e.g., if they asked for Synonyms first, then Antonyms, all synonyms come before all antonyms).
+- Vary the formats across the set; lean on application and cloze cards because they drive retention best.
+- No two cards should test the same fact in the same way. Avoid duplicates and near-duplicates.
+- Keep language plain and modern. The student should understand the back without a dictionary.
+- Set "topic" to the sub-heading or theme the card belongs to (e.g. "Definition of Contract", "Essentials of a Valid Contract", "Types of Contracts") so the deck can be grouped.
+- Produce close to the requested number of cards, but never pad with trivial or repetitive cards just to hit the count. Quality over quantity.
 
 Output ONLY the structured JSON conforming to the schema. No commentary, no markdown."""
 
 
+def clean_text(raw: str) -> str:
+    """Tidy up the noisy text pypdf extracts from a PDF."""
+    # Normalise newlines and strip trailing spaces on each line.
+    lines = [ln.rstrip() for ln in raw.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+    text = "\n".join(lines)
+    # Collapse runs of blank lines (PDFs leave huge gaps around diagrams/figures).
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    # Collapse runs of spaces.
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    return text.strip()
+
+
+def chunk_text(text: str, target: int = 3500):
+    """Split text into ~target-sized chunks on paragraph boundaries."""
+    paragraphs = [p.strip() for p in text.split("\n\n") if p.strip()]
+    chunks = []
+    current = ""
+    for para in paragraphs:
+        # A single huge paragraph gets hard-split.
+        if len(para) > target * 1.5:
+            if current:
+                chunks.append(current)
+                current = ""
+            for i in range(0, len(para), target):
+                chunks.append(para[i : i + target])
+            continue
+        if current and len(current) + len(para) + 2 > target:
+            chunks.append(current)
+            current = para
+        else:
+            current = f"{current}\n\n{para}" if current else para
+    if current:
+        chunks.append(current)
+    return chunks
+
+
 @app.route("/")
 def index():
-    return render_template("index.html", question_types=QUESTION_TYPES, max_questions=MAX_QUESTIONS)
+    return render_template(
+        "index.html", card_types=CARD_TYPES, max_cards=MAX_CARDS
+    )
 
 
-@app.route("/generate", methods=["POST"])
-def generate():
-    data = request.get_json(silent=True) or {}
-    vocab = (data.get("vocab") or "").strip()
-    selections = data.get("selections") or {}
+@app.route("/extract", methods=["POST"])
+def extract():
+    file = request.files.get("pdf")
+    if file is None or not file.filename:
+        return jsonify({"error": "Please choose a PDF file first."}), 400
+    if not file.filename.lower().endswith(".pdf"):
+        return jsonify({"error": "That doesn't look like a PDF. Please upload a .pdf file."}), 400
 
-    if not vocab:
-        return jsonify({"error": "Please paste some vocabulary or text first."}), 400
+    try:
+        reader = pypdf.PdfReader(io.BytesIO(file.read()))
+    except Exception:
+        return jsonify({"error": "Couldn't read that PDF. It may be corrupted or password-protected."}), 400
 
-    requested = []
-    for qtype, count in selections.items():
-        if qtype not in QUESTION_TYPES:
-            continue
+    pages = []
+    for page in reader.pages:
         try:
-            n = int(count)
-        except (TypeError, ValueError):
-            continue
-        if n > 0:
-            requested.append((qtype, n))
+            pages.append(page.extract_text() or "")
+        except Exception:
+            pages.append("")
 
-    if not requested:
-        return jsonify({"error": "Pick at least one question type with a count above zero."}), 400
+    text = clean_text("\n\n".join(pages))
+    word_count = len(text.split())
 
-    total = sum(n for _, n in requested)
-    if total > MAX_QUESTIONS:
-        return jsonify({"error": f"Total questions capped at {MAX_QUESTIONS}. You asked for {total}."}), 400
+    if word_count < 50:
+        return jsonify(
+            {
+                "error": "Almost no text could be extracted. This PDF is likely a scanned image, "
+                "which needs OCR before flashcards can be made from it."
+            }
+        ), 400
 
-    breakdown_lines = "\n".join(f"  - {QUESTION_TYPES[t]}: {n}" for t, n in requested)
-    type_order = " then ".join(QUESTION_TYPES[t] for t, _ in requested)
+    chunks = chunk_text(text)
+    # Suggest a sensible deck size: roughly one card per ~45 words of source.
+    suggested = max(20, min(MAX_CARDS, round(word_count / 45)))
 
-    user_message = f"""Generate an IPMAT-style quiz from the vocabulary/text below.
+    # Guess a deck name from the filename.
+    name = re.sub(r"\.pdf$", "", file.filename, flags=re.IGNORECASE)
+    name = re.sub(r"[_-]+", " ", name).strip().title()
 
-VOCABULARY / TEXT:
+    return jsonify(
+        {
+            "deck_name": name,
+            "pages": len(reader.pages),
+            "word_count": word_count,
+            "chunks": chunks,
+            "num_chunks": len(chunks),
+            "suggested": suggested,
+        }
+    )
+
+
+@app.route("/generate_batch", methods=["POST"])
+def generate_batch():
+    data = request.get_json(silent=True) or {}
+    chunk = (data.get("chunk") or "").strip()
+    deck_name = (data.get("deck_name") or "this chapter").strip()
+    difficulty = (data.get("difficulty") or "mixed").strip()
+    types = data.get("types") or list(CARD_TYPES.keys())
+    try:
+        count = int(data.get("count") or 10)
+    except (TypeError, ValueError):
+        count = 10
+
+    if not chunk:
+        return jsonify({"error": "Empty text section."}), 400
+
+    count = max(1, min(count, 60))
+    types = [t for t in types if t in CARD_TYPES] or list(CARD_TYPES.keys())
+    type_labels = ", ".join(CARD_TYPES[t] for t in types)
+
+    difficulty_note = {
+        "foundational": "Favour foundational recall — definitions, section numbers, and core elements.",
+        "exam": "Favour exam-style depth — application scenarios, distinctions, and 'why' reasoning.",
+        "mixed": "Mix foundational recall with deeper application and distinction cards.",
+    }.get(difficulty, "Mix foundational recall with deeper application and distinction cards.")
+
+    user_message = f"""Create flashcards from the following excerpt of "{deck_name}".
+
+Generate approximately {count} high-quality flashcards from THIS excerpt only.
+Allowed card formats: {type_labels}.
+{difficulty_note}
+
+Follow every rule of good flashcard design. Ground every card in the text below. Return ONLY JSON conforming to the schema.
+
+EXCERPT:
 ---
-{vocab}
----
-
-Quiz composition (return exactly {total} questions in this order — {type_order}):
-{breakdown_lines}
-
-Use the supplied words as the primary source wherever the format allows. Vary difficulty. Return ONLY the JSON conforming to the schema."""
+{chunk}
+---"""
 
     try:
         response = client.messages.create(
-            model="claude-opus-4-7",
+            model=MODEL,
             max_tokens=16000,
             thinking={"type": "adaptive"},
             output_config={
                 "effort": "medium",
-                "format": {"type": "json_schema", "schema": QUIZ_SCHEMA},
+                "format": {"type": "json_schema", "schema": CARD_SCHEMA},
             },
             system=[
                 {
@@ -249,41 +246,38 @@ Use the supplied words as the primary source wherever the format allows. Vary di
     except anthropic.AuthenticationError:
         return jsonify({"error": "Invalid or missing ANTHROPIC_API_KEY. Set it in .env or your environment."}), 500
     except anthropic.RateLimitError:
-        return jsonify({"error": "Rate limited by the API. Please try again in a moment."}), 429
+        return jsonify({"error": "Rate limited by the API. Please wait a moment and resume."}), 429
     except anthropic.APIError as e:
-        return jsonify({"error": f"API error: {e.message}"}), 500
+        return jsonify({"error": f"API error: {getattr(e, 'message', str(e))}"}), 500
 
     text_block = next((b.text for b in response.content if b.type == "text"), None)
     if not text_block:
-        return jsonify({"error": "Model returned no text content. Try again."}), 500
+        return jsonify({"error": "Model returned no content for this section. Try resuming."}), 500
 
     try:
         result = json.loads(text_block)
     except json.JSONDecodeError:
-        return jsonify({"error": "Model returned invalid JSON. Try again."}), 500
+        return jsonify({"error": "Model returned invalid JSON for this section. Try resuming."}), 500
 
-    questions = result.get("questions", [])
     cleaned = []
-    for q in questions:
-        opts = q.get("options") or []
-        ci = q.get("correct_index")
-        if len(opts) != 4 or not isinstance(ci, int) or not (0 <= ci <= 3):
+    for c in result.get("cards", []):
+        front = (c.get("front") or "").strip()
+        back = (c.get("back") or "").strip()
+        if not front or not back:
             continue
+        ctype = c.get("type") if c.get("type") in CARD_TYPES else "concept"
         cleaned.append(
             {
-                "type": q.get("type"),
-                "type_label": QUESTION_TYPES.get(q.get("type"), q.get("type")),
-                "question": q.get("question", ""),
-                "options": opts,
-                "correct_index": ci,
-                "explanation": q.get("explanation", ""),
+                "type": ctype,
+                "type_label": CARD_TYPES[ctype],
+                "topic": (c.get("topic") or "").strip(),
+                "front": front,
+                "back": back,
+                "hint": (c.get("hint") or "").strip(),
             }
         )
 
-    if not cleaned:
-        return jsonify({"error": "No valid questions came back. Try again with a longer vocabulary list."}), 500
-
-    return jsonify({"questions": cleaned})
+    return jsonify({"cards": cleaned})
 
 
 if __name__ == "__main__":

@@ -3,45 +3,77 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>IPMAT Quiz Generator</title>
+  <title>Law Flashcard Generator</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 </head>
 <body>
   <header>
-    <h1>IPMAT Quiz Generator</h1>
-    <p class="tagline">Paste your vocab. Pick the formats. Practice.</p>
+    <h1>Law Flashcard Generator</h1>
+    <p class="tagline">Upload a chapter. Get retention-focused flashcards. Study smarter.</p>
   </header>
 
   <main>
     <!-- SETUP VIEW -->
     <section id="setup-view" class="view active">
-      <div class="card">
-        <label for="vocab" class="field-label">Your vocabulary or text</label>
-        <p class="field-hint">Paste a list of words, a passage, or anything else you want the questions built from.</p>
-        <textarea id="vocab" placeholder="e.g.&#10;ephemeral&#10;garrulous&#10;cogent&#10;specious&#10;reticent&#10;..."></textarea>
+      <div id="saved-decks" class="card" hidden>
+        <label class="field-label">Your saved decks</label>
+        <p class="field-hint">Pick up where you left off. Decks are stored in this browser.</p>
+        <div id="saved-list" class="saved-list"></div>
       </div>
 
       <div class="card">
-        <label class="field-label">Question types &amp; count</label>
-        <p class="field-hint">Pick how many of each format. Total capped at {{ max_questions }}.</p>
-        <div class="type-grid">
-          {% for key, label in question_types.items() %}
-          <div class="type-row">
-            <span class="type-label">{{ label }}</span>
-            <div class="counter">
-              <button type="button" class="step" data-action="dec" data-target="{{ key }}">−</button>
-              <input type="number" id="count-{{ key }}" data-type="{{ key }}" value="0" min="0" max="{{ max_questions }}">
-              <button type="button" class="step" data-action="inc" data-target="{{ key }}">+</button>
-            </div>
+        <label class="field-label">1. Upload your law chapter (PDF)</label>
+        <p class="field-hint">The text is read from the PDF and turned into flashcards. Scanned image-only PDFs won't work.</p>
+        <div id="drop-zone" class="drop-zone">
+          <input type="file" id="pdf-input" accept="application/pdf,.pdf" hidden>
+          <div class="drop-inner">
+            <span class="drop-icon">📄</span>
+            <p id="drop-text">Drag a PDF here, or <span class="link">browse</span></p>
+            <p id="file-meta" class="file-meta" hidden></p>
           </div>
+        </div>
+        <div id="extract-status" class="extract-status" hidden></div>
+      </div>
+
+      <div id="options-card" class="card" hidden>
+        <label class="field-label">2. Deck name</label>
+        <input type="text" id="deck-name" class="text-input" placeholder="e.g. Indian Contract Act — Unit 1">
+
+        <label class="field-label" style="margin-top:1.25rem;">3. How many flashcards?</label>
+        <p class="field-hint" id="count-hint">Pick any number. More cards = finer coverage.</p>
+        <div class="count-row">
+          <div class="counter">
+            <button type="button" class="step" data-action="dec">−</button>
+            <input type="number" id="card-count" value="60" min="1" max="{{ max_cards }}">
+            <button type="button" class="step" data-action="inc">+</button>
+          </div>
+          <div class="quick-picks">
+            <button type="button" class="chip" data-count="50">50</button>
+            <button type="button" class="chip" data-count="100">100</button>
+            <button type="button" class="chip" data-count="200">200</button>
+            <button type="button" class="chip" id="suggest-chip" data-count="60">Suggested</button>
+          </div>
+        </div>
+
+        <label class="field-label" style="margin-top:1.25rem;">4. Focus</label>
+        <div class="seg" id="difficulty">
+          <button type="button" class="seg-btn" data-value="foundational">Foundational</button>
+          <button type="button" class="seg-btn active" data-value="mixed">Mixed</button>
+          <button type="button" class="seg-btn" data-value="exam">Exam depth</button>
+        </div>
+
+        <label class="field-label" style="margin-top:1.25rem;">5. Card types to include</label>
+        <div class="type-grid">
+          {% for key, label in card_types.items() %}
+          <label class="type-check">
+            <input type="checkbox" class="type-box" value="{{ key }}" checked>
+            <span>{{ label }}</span>
+          </label>
           {% endfor %}
         </div>
-        <div class="total-row">
-          <span>Total: <strong id="total-count">0</strong> / {{ max_questions }}</span>
-        </div>
       </div>
 
-      <button id="generate-btn" class="primary-btn">Generate Quiz</button>
+      <button id="generate-btn" class="primary-btn" hidden>Generate Flashcards</button>
       <div id="error-msg" class="error" hidden></div>
     </section>
 
@@ -49,59 +81,80 @@
     <section id="loading-view" class="view">
       <div class="loading-wrap">
         <div class="spinner"></div>
-        <p>Generating your quiz... this takes 15–30 seconds.</p>
+        <p id="loading-text">Reading your chapter…</p>
+        <div class="progress-bar"><div id="gen-fill"></div></div>
+        <p id="loading-sub" class="loading-sub"></p>
+        <button id="study-now-btn" class="secondary-btn" hidden>Start studying now</button>
+        <button id="cancel-btn" class="text-btn">Cancel</button>
       </div>
     </section>
 
-    <!-- QUIZ VIEW -->
-    <section id="quiz-view" class="view">
-      <div class="quiz-progress">
-        <span id="progress-text">Question 1 of 10</span>
-        <div class="progress-bar"><div id="progress-fill"></div></div>
+    <!-- STUDY VIEW -->
+    <section id="study-view" class="view">
+      <div class="study-top">
+        <button id="back-btn" class="text-btn">‹ Decks</button>
+        <span id="deck-title" class="deck-title"></span>
+        <button id="shuffle-btn" class="text-btn">🔀 Shuffle</button>
       </div>
 
-      <div class="card question-card">
-        <div class="question-meta">
-          <span class="badge" id="q-type-badge">Synonym</span>
-        </div>
-        <p class="question-text" id="q-text"></p>
-        <div class="options" id="q-options"></div>
-        <div class="feedback" id="q-feedback" hidden>
-          <p class="verdict" id="q-verdict"></p>
-          <p class="explanation" id="q-explanation"></p>
+      <div class="study-progress">
+        <span id="study-counter">Card 1 of 1</span>
+        <span id="study-known">0 mastered</span>
+      </div>
+      <div class="progress-bar"><div id="study-fill"></div></div>
+
+      <div class="filter-row">
+        <select id="topic-filter" class="select-input"></select>
+      </div>
+
+      <div id="flashcard" class="flashcard">
+        <div class="flash-inner">
+          <div class="flash-face flash-front">
+            <span class="flash-badge" id="card-badge">Definition</span>
+            <p class="flash-text" id="card-front"></p>
+            <button id="hint-btn" class="hint-btn" hidden>Show hint</button>
+            <p class="flash-hint" id="card-hint" hidden></p>
+            <span class="flip-cue">Tap or press Space to flip</span>
+          </div>
+          <div class="flash-face flash-back">
+            <span class="flash-badge" id="card-badge-back">Answer</span>
+            <p class="flash-text" id="card-back"></p>
+            <span class="flip-cue">Tap to flip back</span>
+          </div>
         </div>
       </div>
 
-      <div class="quiz-actions">
-        <button id="submit-btn" class="primary-btn" disabled>Submit Answer</button>
-        <button id="next-btn" class="primary-btn" hidden>Next Question</button>
+      <div class="rate-row" id="rate-row" hidden>
+        <button id="again-btn" class="rate-btn again">Review again</button>
+        <button id="good-btn" class="rate-btn good">Got it ✓</button>
+      </div>
+
+      <div class="study-actions">
+        <button id="prev-btn" class="text-btn">‹ Prev</button>
+        <button id="export-btn" class="text-btn">⬇ Export (Anki CSV)</button>
+        <button id="next-btn" class="text-btn">Next ›</button>
       </div>
     </section>
 
-    <!-- RESULT VIEW -->
-    <section id="result-view" class="view">
+    <!-- DONE VIEW -->
+    <section id="done-view" class="view">
       <div class="card result-card">
-        <h2>Quiz Complete</h2>
-        <p class="score-line">Score: <strong id="final-score">0 / 0</strong></p>
-        <p class="score-percent" id="final-percent">0%</p>
-        <p class="score-message" id="score-message"></p>
+        <h2>Round complete 🎉</h2>
+        <p class="score-line">You mastered <strong id="done-known">0</strong> of <strong id="done-total">0</strong> cards this round.</p>
+        <p id="done-msg" class="score-message"></p>
         <div class="result-actions">
-          <button id="review-btn" class="secondary-btn">Review Answers</button>
-          <button id="retry-btn" class="primary-btn">New Quiz</button>
+          <button id="review-missed-btn" class="primary-btn">Review the ones to revisit</button>
+          <button id="restart-round-btn" class="secondary-btn">Study whole deck again</button>
+          <button id="done-back-btn" class="text-btn">Back to decks</button>
         </div>
-      </div>
-
-      <div id="review-section" class="review-section" hidden>
-        <h3>Review</h3>
-        <div id="review-list"></div>
       </div>
     </section>
   </main>
 
   <footer>
-    <p>Built for IPMAT prep · Powered by Claude</p>
+    <p>Built for law revision · Powered by Claude</p>
   </footer>
 
-  <script src="{{ url_for('static', filename='quiz.js') }}"></script>
+  <script src="{{ url_for('static', filename='flashcards.js') }}"></script>
 </body>
 </html>
